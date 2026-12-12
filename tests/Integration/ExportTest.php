@@ -62,6 +62,21 @@ class ExportTest extends IntegrationTestCase
         $this->assertSame('news.com', $rows[1][0]);
     }
 
+    public function testBreakdownsIncludeArchivedAndRawDataWithSiteFilter(): void
+    {
+        $day = date('Y-m-d', strtotime('yesterday'));
+        $hit = ['site' => 'a.com', 'page_path' => '/page', 'referrer_domain' => 'news.com', 'country_code' => 'DE'];
+        $this->insertHit($hit + ['created_at' => strtotime($day . ' 12:00')]);
+        \MintyMetrics\summarize_day($day, 'a.com');
+        // The leftover raw row must not double count.
+        $this->insertHit($hit);
+        $this->insertHit(['site' => 'b.com', 'page_path' => '/other']);
+
+        $this->assertSame([['/page', '2', '2']], array_slice($this->export('pages', 'a.com'), 1));
+        $this->assertSame([['news.com', '2', '2']], array_slice($this->export('referrers', 'a.com'), 1));
+        $this->assertSame([['DE', '2']], array_slice($this->export('countries', 'a.com'), 1));
+    }
+
     public function testSummariesExport(): void
     {
         self::$testDb->exec("INSERT INTO daily_summaries (date, site, pageviews, unique_visitors, bounce_rate, avg_time_on_page)

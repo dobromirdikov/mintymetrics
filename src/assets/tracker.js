@@ -15,16 +15,43 @@
         }
     } catch (e) {}
 
+    var sensitive = new RegExp('{{SENSITIVE_QUERY_PATTERN}}');
+    var trackingParams = '{{TRACKING_QUERY_PARAMS}}'.split(',');
+
+    // Filter before sending, including on legacy image requests logged by web servers.
+    // Keep the original encoding and order of ordinary query parameters.
     function currentPage() {
-        return location.pathname + location.search;
+        if (!location.search) return location.pathname;
+        var kept = location.search.slice(1).split('&').filter(function(pair) {
+            if (!pair) return false;
+            var name;
+            try {
+                name = decodeURIComponent(pair.split('=', 1)[0].replace(/\+/g, ' ')).toLowerCase();
+            } catch (e) { return false; }
+            return name.indexOf('utm_') !== 0 && trackingParams.indexOf(name) < 0 && !sensitive.test(name);
+        });
+        return location.pathname + (kept.length ? '?' + kept.join('&') : '');
     }
 
-    // Send a GET-style request that survives the page unloading
-    function send(url) {
-        if (navigator.sendBeacon) {
-            try { if (navigator.sendBeacon(url)) return; } catch (e) {}
+    function pixel(url) {
+        var image = new Image();
+        image.referrerPolicy = 'no-referrer';
+        image.src = url;
+    }
+
+    // Avoid sending the unfiltered page URL in the Referer header on same-origin requests.
+    function send(url, body) {
+        if (window.fetch && window.Request && 'keepalive' in Request.prototype) {
+            try {
+                fetch(url, {method: 'POST', body: body, keepalive: true, mode: 'no-cors',
+                    credentials: 'omit', referrerPolicy: 'no-referrer'}).catch(function() {});
+                return;
+            } catch (e) {}
         }
-        new Image().src = url;
+        if (navigator.sendBeacon) {
+            try { if (navigator.sendBeacon(url, body)) return; } catch (e) {}
+        }
+        if (!body) pixel(url);
     }
 
     // ─── Custom events: window.mm('track', name, value?, props?) ───
@@ -57,12 +84,12 @@
     }
 
     function sendTime() {
-        if (visibleSince !== null) {
-            visibleMs += Date.now() - visibleSince;
-            visibleSince = null;
-        }
+        // A single navigation can fire both visibilitychange and pagehide.
+        if (visibleSince === null) return;
+        visibleMs += Date.now() - visibleSince;
+        visibleSince = null;
         var t = Math.round(visibleMs / 1000);
-        if (t < 1 || !page || !navigator.sendBeacon) return;
+        if (t < 1 || !page) return;
 
         var fd = new FormData();
         fd.append('site', site);
@@ -70,7 +97,7 @@
         fd.append('pv', pageviewId);
         fd.append('time', Math.min(t, 3600));
         fd.append('_v', '1');
-        try { navigator.sendBeacon(endpoint + '?beacon', fd); } catch (e) {}
+        send(endpoint + '?beacon', fd);
     }
 
     // ─── Pageviews ───
@@ -111,16 +138,15 @@
             return encodeURIComponent(k) + '=' + encodeURIComponent(data[k]);
         }).join('&');
 
-        new Image().src = endpoint + '?hit&' + qs;
+        pixel(endpoint + '?hit&' + qs);
         startTimer();
     }
 
     // Single-page apps: a pushState/replaceState/popstate that changes the URL is a new pageview
     function onNavigate() {
         if (currentPage() === page) return;
-        var previous = location.origin + page;
         sendTime();
-        sendHit(previous);
+        sendHit('');
     }
 
     function init() {
@@ -131,7 +157,12 @@
         };
 
         // Pageview first, so queued events carry its pageview ID
-        sendHit(document.referrer);
+        var referrer = '';
+        try {
+            var ref = new URL(document.referrer);
+            if (ref.protocol === 'https:' || ref.protocol === 'http:') referrer = ref.origin;
+        } catch (e) {}
+        sendHit(referrer);
 
         // Drain calls queued before the script loaded (read now: during prerendering the
         // stub may have created its queue after this script first ran)

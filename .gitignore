@@ -1,15 +1,22 @@
 # Build output
 analytics.php
+analytics.php.tmp
 
 # Database files
 *.sqlite
 *.sqlite-wal
 *.sqlite-shm
+*.sqlite-journal
 .mm_db_marker
 .mm_db_marker.php
+.mm_setup_token.php
+mm_sessions/
 
 # Geo database (downloaded at runtime)
 IP2LOCATION-LITE-DB1.BIN
+IP2LOCATION-LITE-DB1.IPV6.BIN
+ip2location.bin
+.geo-*.tmp
 
 # Dependencies
 /vendor/

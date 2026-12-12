@@ -447,6 +447,17 @@ class DatabaseTest extends IntegrationTestCase
         });
     }
 
+    public function testMigrationAddsActivityIndexWithoutChangingHits(): void
+    {
+        $this->insertHit(['last_active_at' => 123]);
+        self::$testDb->exec('DROP INDEX idx_hits_active');
+        self::$testDb->exec("UPDATE settings SET value = '6' WHERE key = 'schema_version'");
+        \MintyMetrics\db_init_with(self::$testDb);
+        $this->assertSame(\MintyMetrics\SCHEMA_VERSION, \MintyMetrics\db_schema_version(self::$testDb));
+        $this->assertSame(123, self::$testDb->querySingle('SELECT last_active_at FROM hits'));
+        $this->assertSame(1, self::$testDb->querySingle("SELECT COUNT(*) FROM sqlite_master WHERE name = 'idx_hits_active'"));
+    }
+
     public function testFailedMigrationThrowsAndKeepsVersion(): void
     {
         $this->withTempDb(function (\SQLite3 $db) {

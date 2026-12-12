@@ -614,6 +614,9 @@ function apply_timezone(): void {
  * Check a Y-m-d string is a real calendar date.
  */
 function is_valid_date(string $date): bool {
+    if (!\preg_match('/^\d{4}-\d{2}-\d{2}$/D', $date)) {
+        return false;
+    }
     $dt = \DateTimeImmutable::createFromFormat('!Y-m-d', $date);
     return $dt !== false && $dt->format('Y-m-d') === $date;
 }

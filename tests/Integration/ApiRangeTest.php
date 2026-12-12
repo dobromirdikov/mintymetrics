@@ -308,17 +308,43 @@ class ApiRangeTest extends IntegrationTestCase
         $this->assertContains('old-site.com', \MintyMetrics\api_sites()['sites']);
     }
 
+    public function testMergedRankingIncludesRawRowsBelowTheOldTenThousandCutoff(): void
+    {
+        $day = $this->daysAgo(2);
+        $this->insertSummary($day, 'a.com', 8, 4, ['top_pages' => json_encode(['/z' => [8, 4]])]);
+        self::$testDb->exec("WITH RECURSIVE seq(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM seq WHERE i<10000)
+            INSERT INTO hits (site, visitor_hash, page_path) SELECT 'a.com', 'v', '/' || i FROM seq");
+        $this->insertHit(['site' => 'a.com', 'page_path' => '/z']);
+        [$from, $to] = $this->range($day, date('Y-m-d'));
+
+        \MintyMetrics\with_read_snapshot(function () use ($from, $to) {
+            $first = \MintyMetrics\api_pages('a.com', $from, $to, 1, 0)['rows'];
+            $this->assertSame([['page_path' => '/z', 'views' => 9, 'uniques' => 5]], $first);
+            $this->assertCount(1, \MintyMetrics\api_pages('a.com', $from, $to, 1, 10000)['rows']);
+        });
+    }
+
+    public function testLiveCountsOldPagesWithFreshBeaconsOnceAcrossSites(): void
+    {
+        $this->insertHit(['site' => 'a.com', 'visitor_hash' => 'old', 'created_at' => time() - 90000, 'last_active_at' => time()]);
+        $this->insertHit(['site' => 'b.com', 'visitor_hash' => 'recent', 'last_active_at' => time()]);
+        $this->insertHit(['site' => 'c.com', 'visitor_hash' => 'other', 'last_active_at' => time()]);
+        $this->assertSame(2, \MintyMetrics\api_live('a.com,b.com')['count']);
+        $this->assertSame(3, \MintyMetrics\api_live('')['count']);
+    }
+
     public function testLiveQueryUsesAnIndex(): void
     {
         foreach (['', " AND site = 'a.com'"] as $siteFilter) {
-            $sql = \MintyMetrics\live_count_sql('created_at >= 1 AND (created_at >= 2 OR last_active_at >= 2)' . $siteFilter);
+            $sql = \MintyMetrics\live_count_sql($siteFilter);
             $plan = '';
             $r = self::$testDb->query('EXPLAIN QUERY PLAN ' . $sql);
             while ($row = $r->fetchArray(SQLITE3_ASSOC)) {
                 $plan .= $row['detail'] . "\n";
             }
             // SQLite < 3.36 words plans as "SEARCH TABLE hits ..."
-            $this->assertMatchesRegularExpression('/SEARCH (TABLE )?hits USING (COVERING )?INDEX/', $plan);
+            $this->assertMatchesRegularExpression('/SEARCH (TABLE )?hits USING (COVERING )?INDEX idx_hits_(site_)?created/', $plan);
+            $this->assertMatchesRegularExpression('/SEARCH (TABLE )?hits USING (COVERING )?INDEX idx_hits_active/', $plan);
             $this->assertDoesNotMatchRegularExpression('/SCAN (TABLE )?hits/', $plan);
         }
     }
@@ -330,6 +356,8 @@ class ApiRangeTest extends IntegrationTestCase
             'reversed' => ['2026-02-01', '2026-01-01'],
             'too long' => ['0001-01-01', '9999-12-31'],
             'wrong format' => ['01/01/2026', '2026-01-02'],
+            'embedded null' => ["2026-01-01\0", '2026-01-02'],
+            'no representable next day' => ['9999-12-30', '9999-12-31'],
         ];
     }
 
@@ -337,6 +365,16 @@ class ApiRangeTest extends IntegrationTestCase
     public function testDateRangeValidation(string $from, string $to): void
     {
         $this->assertArrayHasKey('error', \MintyMetrics\parse_date_range($from, $to));
+    }
+
+    public function testDateRangeCountsBothEndpoints(): void
+    {
+        $week = \MintyMetrics\parse_date_range(null, '2026-04-02');
+        $this->assertSame('2026-03-27', $week['from']);
+        $today = date('Y-m-d');
+        $this->assertSame($this->daysAgo(6), \MintyMetrics\parse_date_range('', '')['from']);
+        $this->assertArrayNotHasKey('error', \MintyMetrics\parse_date_range($this->daysAgo(\MintyMetrics\MAX_RANGE_DAYS - 1), $today));
+        $this->assertArrayHasKey('error', \MintyMetrics\parse_date_range($this->daysAgo(\MintyMetrics\MAX_RANGE_DAYS), $today));
     }
 
     public function testDateRangeCoversWholeLocalDays(): void

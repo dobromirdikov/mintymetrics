@@ -4,14 +4,14 @@ namespace MintyMetrics;
 /** Longest date range the API and export accept (about 5 years). */
 const MAX_RANGE_DAYS = 1830;
 
-/** Cap on raw rows merged with summaries for a breakdown spanning both. */
-const BREAKDOWN_MERGE_LIMIT = 10000;
 
 /**
  * Handle API requests. Dispatches to the appropriate handler based on the action parameter.
  */
 function handle_api(): void {
     auth_require();
+    // Let dashboard panels load concurrently, even during a slow query or export.
+    \session_write_close();
 
     \header('Content-Type: application/json; charset=utf-8');
     \header('Cache-Control: no-store');
@@ -95,16 +95,21 @@ function parse_site_param(string $rawSite): string {
  * @return array{from:string,to:string,fromTs:int,toTs:int}|array{error:string}
  */
 function parse_date_range(?string $from, ?string $to): array {
-    $from = ($from === null || $from === '') ? \date('Y-m-d', \strtotime('-7 days')) : $from;
     $to = ($to === null || $to === '') ? \date('Y-m-d') : $to;
-
-    if (!is_valid_date($from) || !is_valid_date($to)) {
+    // The exclusive upper bound (the following midnight) must have a four-digit year.
+    if (!is_valid_date($to) || $to === '9999-12-31') {
+        return ['error' => 'Invalid date format'];
+    }
+    if ($from === null || $from === '') {
+        $from = (new \DateTimeImmutable($to))->modify('-6 days')->format('Y-m-d');
+    }
+    if (!is_valid_date($from)) {
         return ['error' => 'Invalid date format'];
     }
     if ($from > $to) {
         return ['error' => 'Start date is after end date'];
     }
-    $days = (int) (new \DateTimeImmutable($from))->diff(new \DateTimeImmutable($to))->days;
+    $days = (int) (new \DateTimeImmutable($from))->diff(new \DateTimeImmutable($to))->days + 1;
     if ($days > MAX_RANGE_DAYS) {
         return ['error' => 'Date range is too long'];
     }
@@ -240,27 +245,12 @@ function api_summary(string $site, int $fromTs, int $toTs): array {
         $params = [':from' => $parts['raw'][0], ':to' => $parts['raw'][1]];
         apply_site_filter($where, $params, $site);
 
-        $stmt = $db->prepare("
-            SELECT COUNT(*) as pv, COUNT(DISTINCT visitor_hash) as uv,
-                   COALESCE(SUM(time_on_page), 0) as tsum, COUNT(time_on_page) as tcount
-            FROM hits WHERE {$where}
-        ");
-        bind_params($stmt, $params);
-        $row = $stmt->execute()->fetchArray(SQLITE3_ASSOC);
-        $pageviews += (int) $row['pv'];
-        $uniques += (int) $row['uv'];
-        $timeSum += (float) $row['tsum'];
-        $timeCount += (int) $row['tcount'];
-
-        // Single-page visits: visitor hashes (one per visitor per day) with exactly one hit
-        $stmt = $db->prepare("
-            SELECT COUNT(*) as bounced FROM (
-                SELECT visitor_hash FROM hits WHERE {$where}
-                GROUP BY visitor_hash HAVING COUNT(*) = 1
-            )
-        ");
-        bind_params($stmt, $params);
-        $bounced += (int) $stmt->execute()->fetchArray(SQLITE3_ASSOC)['bounced'];
+        $row = raw_totals($db, $where, $params);
+        $pageviews += (int) $row['pageviews'];
+        $uniques += (int) $row['uniques'];
+        $bounced += (int) $row['bounced'];
+        $timeSum += (float) $row['time_sum'];
+        $timeCount += (int) $row['time_count'];
     }
 
     return [
@@ -340,81 +330,114 @@ function api_chart(string $site, string $from, string $to, int $fromTs, int $toT
 }
 
 /**
- * Generic breakdown of one hits column, merged with daily summaries when the
- * range reaches into summarized days. Returns rows of [val, views, visitors].
- *
- * @param string      $column         hits column (from a fixed allow-list in callers)
- * @param string|null $summaryColumn  daily_summaries JSON column holding the same breakdown
- * @param string      $order          'views' or 'visitors'
- * @param bool        $excludeOwnSite drop rows equal to the hit's own site (self-referrals)
+ * Stream a ranked breakdown for the dashboard or a CSV. Column names come
+ * from the fixed lists in the callers. Raw-only requests use one SELECT.
  */
-function breakdown(string $site, int $fromTs, int $toTs, string $column, ?string $summaryColumn,
-                   string $order, int $limit, int $offset, bool $excludeOwnSite = false): array {
+function breakdown(string $site, int $fromTs, int $toTs, string $column, string $summaryColumn,
+                   string $order, int $limit, int $offset, bool $excludeOwnSite = false): \Generator {
     $db = db();
     $parts = range_parts($fromTs, $toTs);
-    $merging = $parts['summary'] !== null && $summaryColumn !== null;
     $orderSql = $order === 'views' ? 'views DESC, visitors DESC' : 'visitors DESC, views DESC';
-    $ownSiteSql = $excludeOwnSite
-        ? " AND {$column} != site AND {$column} != ('www.' || site) AND ('www.' || {$column}) != site"
-        : '';
-
-    $rows = [];
+    $params = [];
+    $sql = '';
     if ($parts['raw'] !== null) {
-        $where = "created_at BETWEEN :from AND :to AND {$column} IS NOT NULL{$ownSiteSql}" . $parts['exclude'];
+        $where = "created_at BETWEEN :from AND :to AND {$column} IS NOT NULL" . $parts['exclude'];
+        if ($excludeOwnSite) {
+            $where .= " AND {$column} != site AND {$column} != ('www.' || site) AND ('www.' || {$column}) != site";
+        }
         $params = [':from' => $parts['raw'][0], ':to' => $parts['raw'][1]];
         apply_site_filter($where, $params, $site);
-        $stmt = $db->prepare("
-            SELECT {$column} as val, COUNT(*) as views, COUNT(DISTINCT visitor_hash) as visitors
-            FROM hits WHERE {$where}
-            GROUP BY {$column}
-            ORDER BY {$orderSql}, val
-            LIMIT :limit OFFSET :offset
-        ");
-        bind_params($stmt, $params);
-        $stmt->bindValue(':limit', $merging ? BREAKDOWN_MERGE_LIMIT : $limit, SQLITE3_INTEGER);
-        $stmt->bindValue(':offset', $merging ? 0 : $offset, SQLITE3_INTEGER);
+        $sql = "SELECT {$column} as val, COUNT(*) as views, COUNT(DISTINCT visitor_hash) as visitors
+                FROM hits WHERE {$where} GROUP BY {$column}";
+    }
+
+    $merging = $parts['summary'] !== null;
+    if ($merging) {
+        // Rank only after adding every group. A low-ranked raw page may be the
+        // top page across the whole period. Keep large merges out of PHP memory.
+        $db->exec('CREATE TEMP TABLE mm_breakdown (val TEXT PRIMARY KEY, views INTEGER, visitors INTEGER) WITHOUT ROWID');
+    }
+    try {
+        if ($merging) {
+            if ($sql !== '') {
+                $stmt = $db->prepare('INSERT INTO temp.mm_breakdown ' . $sql);
+                bind_params($stmt, $params);
+                $stmt->execute();
+            }
+            merge_summaries($site, $parts['summary'], $column, $summaryColumn, $excludeOwnSite);
+            $sql = 'SELECT val, views, visitors FROM temp.mm_breakdown';
+            $params = [];
+        }
+
+        $stmt = $db->prepare("{$sql} ORDER BY {$orderSql}, val LIMIT :limit OFFSET :offset");
+        bind_params($stmt, $params + [':limit' => $limit, ':offset' => $offset]);
         $result = $stmt->execute();
         while ($row = $result->fetchArray(SQLITE3_ASSOC)) {
-            $rows[] = ['val' => (string) $row['val'], 'views' => (int) $row['views'], 'visitors' => (int) $row['visitors']];
+            yield $row;
+        }
+    } finally {
+        if (isset($result)) {
+            $result->finalize();
+        }
+        if ($merging) {
+            $db->exec('DROP TABLE temp.mm_breakdown');
         }
     }
+}
 
-    if (!$merging) {
-        return $rows;
-    }
-
-    // Merge per-day summary breakdowns (each holds that day's top entries)
-    $merged = [];
-    foreach ($rows as $row) {
-        $merged[$row['val']] = $row;
-    }
+/** Fold each archived day's top entries into the connection-local breakdown. */
+function merge_summaries(string $site, array $dates, string $column, string $summaryColumn, bool $excludeOwnSite): void {
+    $db = db();
     $where = "date BETWEEN :from AND :to AND {$summaryColumn} IS NOT NULL";
-    $params = [':from' => $parts['summary'][0], ':to' => $parts['summary'][1]];
+    $params = [':from' => $dates[0], ':to' => $dates[1]];
     apply_site_filter($where, $params, $site);
     $stmt = $db->prepare("SELECT site, {$summaryColumn} as data FROM daily_summaries WHERE {$where}");
     bind_params($stmt, $params);
     $result = $stmt->execute();
+    $upsert = $db->prepare('INSERT INTO temp.mm_breakdown VALUES (:val, :views, :visitors)
+        ON CONFLICT(val) DO UPDATE SET views = views + excluded.views, visitors = visitors + excluded.visitors');
     while ($row = $result->fetchArray(SQLITE3_ASSOC)) {
         $entries = \json_decode((string) $row['data'], true);
         if (!\is_array($entries)) {
             continue;
+        }
+        if ($summaryColumn === 'utm_summary') {
+            $entries = utm_summary_entries($entries, \substr($column, 4));
         }
         foreach ($entries as $val => $counts) {
             $val = (string) $val;
             if ($excludeOwnSite && is_own_site($val, (string) $row['site'])) {
                 continue;
             }
-            // v4 summaries store [views, visitors]; older ones store visitors only
+            // Pre-v4 summaries stored only the number of visitors.
             [$views, $visitors] = \is_array($counts)
                 ? [(int) ($counts[0] ?? 0), (int) ($counts[1] ?? 0)]
                 : [(int) $counts, (int) $counts];
-            $merged[$val] ??= ['val' => $val, 'views' => 0, 'visitors' => 0];
-            $merged[$val]['views'] += $views;
-            $merged[$val]['visitors'] += $visitors;
+            $upsert->reset();
+            $upsert->bindValue(':val', $val, SQLITE3_TEXT);
+            $upsert->bindValue(':views', $views, SQLITE3_INTEGER);
+            $upsert->bindValue(':visitors', $visitors, SQLITE3_INTEGER);
+            $upsert->execute();
         }
     }
+}
 
-    return sort_and_slice(\array_values($merged), $order, $limit, $offset);
+/** v4 stores separate breakdowns. Older days need regrouping by the selected field. */
+function utm_summary_entries(array $data, string $key): array {
+    if (!\array_is_list($data)) {
+        return \is_array($data[$key] ?? null) ? $data[$key] : [];
+    }
+    $entries = [];
+    foreach ($data as $combo) {
+        $val = $combo[$key] ?? null;
+        if ($val === null || $val === '') {
+            continue;
+        }
+        $entries[$val] ??= [0, 0];
+        $entries[$val][0] += (int) ($combo['views'] ?? $combo['count'] ?? 0);
+        $entries[$val][1] += (int) ($combo['count'] ?? 0);
+    }
+    return $entries;
 }
 
 /**
@@ -424,28 +447,17 @@ function is_own_site(string $domain, string $site): bool {
     return $domain === $site || $domain === 'www.' . $site || 'www.' . $domain === $site;
 }
 
-/**
- * Sort merged breakdown rows by the given metric and apply pagination.
- */
-function sort_and_slice(array $rows, string $order, int $limit, int $offset): array {
-    $secondary = $order === 'views' ? 'visitors' : 'views';
-    \usort($rows, function ($a, $b) use ($order, $secondary) {
-        return [$b[$order], $b[$secondary], $a['val']] <=> [$a[$order], $a[$secondary], $b['val']];
-    });
-    return \array_slice($rows, $offset, $limit);
-}
-
-/**
- * Rename breakdown rows to an endpoint's output keys.
- */
-function map_rows(array $rows, string $valKey, array $fields): array {
-    return \array_map(function ($row) use ($valKey, $fields) {
+/** Rename breakdown rows to an endpoint's output keys. */
+function map_rows(iterable $rows, string $valKey, array $fields): array {
+    $mapped = [];
+    foreach ($rows as $row) {
         $out = [$valKey => $row['val']];
         foreach ($fields as $outKey => $srcKey) {
             $out[$outKey] = $row[$srcKey];
         }
-        return $out;
-    }, $rows);
+        $mapped[] = $out;
+    }
+    return $mapped;
 }
 
 /**
@@ -474,46 +486,7 @@ function api_utm(string $site, int $fromTs, int $toTs, string $groupBy, int $lim
         default    => ['utm_source', 'source'],
     };
 
-    $parts = range_parts($fromTs, $toTs);
-    if ($parts['summary'] === null) {
-        $rows = breakdown($site, $fromTs, $toTs, $column, null, 'visitors', $limit, $offset);
-    } else {
-        // v4 summaries keep a {value: [views, visitors]} map per field. Legacy (pre-v4)
-        // summaries are a list of source/medium/campaign combos, regrouped approximately.
-        $merged = [];
-        foreach (breakdown($site, $fromTs, $toTs, $column, null, 'visitors', BREAKDOWN_MERGE_LIMIT, 0) as $row) {
-            $merged[$row['val']] = $row;
-        }
-        $where = 'date BETWEEN :from AND :to AND utm_summary IS NOT NULL';
-        $params = [':from' => $parts['summary'][0], ':to' => $parts['summary'][1]];
-        apply_site_filter($where, $params, $site);
-        $stmt = db()->prepare("SELECT utm_summary FROM daily_summaries WHERE {$where}");
-        bind_params($stmt, $params);
-        $result = $stmt->execute();
-        while ($row = $result->fetchArray(SQLITE3_ASSOC)) {
-            $combos = \json_decode((string) $row['utm_summary'], true);
-            if (\is_array($combos) && \array_key_exists($key, $combos) && !\array_is_list($combos)) {
-                foreach (\is_array($combos[$key]) ? $combos[$key] : [] as $val => $counts) {
-                    $val = (string) $val;
-                    $merged[$val] ??= ['val' => $val, 'views' => 0, 'visitors' => 0];
-                    $merged[$val]['views'] += (int) ($counts[0] ?? 0);
-                    $merged[$val]['visitors'] += (int) ($counts[1] ?? 0);
-                }
-                continue;
-            }
-            foreach (\is_array($combos) ? $combos : [] as $combo) {
-                $val = $combo[$key] ?? null;
-                if ($val === null || $val === '') {
-                    continue;
-                }
-                $val = (string) $val;
-                $merged[$val] ??= ['val' => $val, 'views' => 0, 'visitors' => 0];
-                $merged[$val]['visitors'] += (int) ($combo['count'] ?? 0);
-                $merged[$val]['views'] += (int) ($combo['views'] ?? $combo['count'] ?? 0);
-            }
-        }
-        $rows = sort_and_slice(\array_values($merged), 'visitors', $limit, $offset);
-    }
+    $rows = breakdown($site, $fromTs, $toTs, $column, 'utm_summary', 'visitors', $limit, $offset);
 
     return ['rows' => map_rows($rows, 'name', ['visitors' => 'visitors', 'views' => 'views']), 'group' => $key];
 }
@@ -563,13 +536,11 @@ function api_live(string $site): array {
     $minutes = (int) get_config('live_visitor_minutes', (string) LIVE_VISITOR_MINUTES);
     $since = \time() - ($minutes * 60);
 
-    // The created_at floor lets SQLite use the index instead of scanning every hit.
-    // Beacons only refresh hits created the same day, so a 1-day floor loses nothing.
-    $where = 'created_at >= :floor AND (created_at >= :since OR last_active_at >= :since)';
-    $params = [':since' => $since, ':floor' => $since - 86400];
-    apply_site_filter($where, $params, $site);
+    $siteFilter = '';
+    $params = [':since' => $since];
+    apply_site_filter($siteFilter, $params, $site);
 
-    $stmt = $db->prepare(live_count_sql($where));
+    $stmt = $db->prepare(live_count_sql($siteFilter));
     bind_params($stmt, $params);
     $count = (int) $stmt->execute()->fetchArray(SQLITE3_ASSOC)['cnt'];
 
@@ -577,11 +548,15 @@ function api_live(string $site): array {
 }
 
 /**
- * Live visitor count query. The unary + keeps SQLite from walking idx_hits_visitor
- * (a full scan) for the DISTINCT and makes it use the created_at range instead.
+ * Search just the live window in each index. UNION deduplicates visitors who
+ * opened several pages or also sent a recent beacon on an older page.
  */
-function live_count_sql(string $where): string {
-    return "SELECT COUNT(DISTINCT +visitor_hash) as cnt FROM hits WHERE {$where}";
+function live_count_sql(string $siteFilter): string {
+    return "SELECT COUNT(*) as cnt FROM (
+        SELECT visitor_hash FROM hits WHERE created_at >= :since{$siteFilter}
+        UNION
+        SELECT visitor_hash FROM hits INDEXED BY idx_hits_active WHERE last_active_at >= :since{$siteFilter}
+    )";
 }
 
 /**

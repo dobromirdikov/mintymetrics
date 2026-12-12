@@ -17,8 +17,8 @@ Drop one file. Know your audience. No cookies, no config, no complexity.
 ## Highlights
 
 - **One file** — upload `analytics.php` to any PHP server, done
-- **No cookies** — GDPR/CCPA-compliant by design, no consent banners needed
-- **No dependencies** — no Composer, no Node.js, no external database
+- **Cookie-free tracking** — the visitor tracker uses no cookies or local storage
+- **No package installation** — runs on PHP 8.1+ with SQLite3 and mbstring
 - **SQLite storage** — auto-created, zero configuration
 - **Privacy-first** — IPs hashed with a daily-rotating salt, never stored raw
 - **Self-hosted** — your data stays on your server
@@ -39,6 +39,8 @@ Drop one file. Know your audience. No cookies, no config, no complexity.
 - DNT / Global Privacy Control support
 - Automatic data retention and daily summarization
 - Rate limiting and brute-force login protection
+
+Daily totals cover the full selected period. Page, referrer and country reports and exports combine recent hits with the top entries saved for each archived day. Raw pageview, event and combined UTM exports cover the raw retention window only.
 
 ## Quick Start
 
@@ -126,8 +128,8 @@ curl -A "MyApp/1.0" \
 ## Requirements
 
 - PHP 8.1+
-- SQLite3 extension (enabled by default on most hosts)
-- Write permission for the database file
+- SQLite3 and mbstring extensions
+- A writable directory for setup and the database
 
 ## Configuration
 
@@ -160,7 +162,7 @@ The distributable `analytics.php` is compiled from modular source files in `/src
 php build.php
 
 # Build with a specific version
-php build.php --version 1.2.0
+php build.php --version 1.2.1
 ```
 
 The build script:
@@ -184,7 +186,7 @@ composer test:integration     # Integration tests only
 composer test -- --filter=UserAgent   # Single test class
 ```
 
-Tests require PHP 8.1+ and the SQLite3 extension. The test suite uses temporary SQLite files that are cleaned up automatically.
+The PHP tests use temporary SQLite files. To test the compiled browser tracker, run `php build.php` then `node --test tests/tracker.test.cjs` with Node.js 18+.
 
 ## Security
 
@@ -259,17 +261,17 @@ build.php             # Build script
 
 ## Privacy & Data Handling
 
-MintyMetrics is designed to be privacy-compliant by default. A detailed privacy page is built into the dashboard at `?compliance`.
+The dashboard explains data collection at `?compliance`.
 
-**Collected:** page URL, referrer, device/browser/OS (from User-Agent), screen resolution, language, country (optional), UTM parameters.
+The tracker records the page path, ordinary query parameters, referring domain, device, browser, OS, screen resolution, language, optional country and UTM parameters. It filters common sensitive query names before transmission and again on the server. Older trackers may still send full URLs. Previously saved referrer URLs expire with their raw pageviews.
 
-**NOT collected:** no cookies, no IP addresses stored (hashed immediately with a daily-rotating salt then discarded), no cross-day tracking, no fingerprinting, no personal data.
+Keep personal information and secrets out of URLs, campaign tags and custom event names, values and properties. The filters cannot recognize every sensitive value. Web server access logs are separate from the analytics database.
 
-**No cookie consent needed** — MintyMetrics uses no cookies, local storage, or any client-side storage. Under GDPR and the ePrivacy Directive, consent requirements apply to information stored on a user's device; since nothing is stored, no banner is required.
+The tracker uses no cookies or local storage. Visitor hashes use the site, IP address, User-Agent and a daily salt. The dashboard uses a session cookie for administrators.
 
 **DNT / GPC:** when Do Not Track or Global Privacy Control signals are detected, no data is collected for that visitor (enabled by default).
 
-**Data retention:** raw pageview data is retained for a configurable period (default 90 days), after which it is aggregated into anonymous daily summaries and deleted. Summaries contain no individual visitor information. Days are counted in the timezone chosen in Settings (detected from your browser during setup).
+Cleanup runs on dashboard visits. It summarizes and deletes old pageviews and deletes expired events. Daily summaries keep top entries without visitor hashes. The raw retention period defaults to 90 days in the configured timezone and can shorten when the database exceeds its size limit.
 
 ## AI Attribution
 

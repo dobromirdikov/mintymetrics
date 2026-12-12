@@ -284,11 +284,12 @@ function render_compliance(): void {
 <body>
     <div class="mm-compliance">
         <a href="' . e(script_path()) . '" class="mm-back">&larr; Back to Dashboard</a>
-        <h1>Privacy &amp; GDPR Compliance</h1>
+        <h1>Privacy and data collection</h1>
 
         <h2>What data is collected</h2>
         <ul>
-            <li>Page URL and referrer URL</li>
+            <li>Page path, filtered query string and referring domain</li>
+            <li>Custom events and any values and properties you send</li>
             <li>Device type, browser, and operating system (from User-Agent)</li>
             <li>Screen resolution and browser language</li>
             <li>Country (when geolocation is enabled, via IP lookup)</li>
@@ -301,14 +302,13 @@ function render_compliance(): void {
             <li>No IP addresses are stored &mdash; IPs are hashed immediately with a daily-rotating salt and then discarded</li>
             <li>No cross-day tracking &mdash; visitor hashes rotate daily by design</li>
             <li>No fingerprinting beyond the IP + User-Agent hash</li>
-            <li>No personal data, no login tracking, no form data</li>
         </ul>
 
-        <h2>Why no cookie consent is needed</h2>
-        <p>MintyMetrics does not use cookies, local storage, or any persistent client-side storage.
-        Under GDPR (Recital 30) and the ePrivacy Directive, cookie consent requirements apply to
-        information stored on or accessed from a user\'s device. Since MintyMetrics stores nothing
-        on the visitor\'s device, no consent banner is required.</p>
+        <h2>Visitor privacy</h2>
+        <p>The tracker uses no cookies or local storage. The dashboard uses a session cookie for administrators.
+        Keep personal information and secrets out of URLs, campaign tags and custom events.
+        The tracker filters common sensitive query names, but it cannot recognize every sensitive value.
+        Web server logs are separate from the analytics database.</p>
 
         <h2>DNT &amp; Global Privacy Control</h2>
         <p>When the Do Not Track (DNT) header or Global Privacy Control (GPC) signal is detected,
@@ -316,8 +316,9 @@ function render_compliance(): void {
 
         <h2>Data retention</h2>
         <p>Raw pageview data is retained for ' . e((string) get_config('data_retention_days', DATA_RETENTION_DAYS)) . ' days,
-        after which it is aggregated into anonymous daily summaries and the raw data is deleted.
-        Daily summaries contain no individual visitor information.</p>
+        then aggregated into daily summaries. Summaries retain top entries without visitor hashes.
+        Raw events expire without aggregation. Cleanup runs on dashboard visits and may shorten retention
+        when the database exceeds its size limit.</p>
 
         <h2>Data storage</h2>
         <p>All data is stored in a local SQLite database on the same server that hosts this analytics tool.

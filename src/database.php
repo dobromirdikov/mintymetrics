@@ -1,7 +1,7 @@
 <?php
 namespace MintyMetrics;
 
-const SCHEMA_VERSION = 6;
+const SCHEMA_VERSION = 7;
 
 /**
  * Get the singleton SQLite3 database connection.
@@ -105,6 +105,7 @@ function db_init_with(\SQLite3 $db): void {
         3 => 'db_migrate_v4',
         4 => 'db_migrate_v5',
         5 => 'db_migrate_v6',
+        6 => 'db_migrate_v7',
     ];
     foreach ($migrations as $fromVersion => $migration) {
         if ($schemaVersion !== $fromVersion) {
@@ -179,6 +180,7 @@ function db_create_schema(\SQLite3 $db): void {
     $db->exec('CREATE INDEX IF NOT EXISTS idx_hits_page ON hits(site, page_path, created_at)');
     $db->exec('CREATE INDEX IF NOT EXISTS idx_hits_created ON hits(created_at)');
     $db->exec('CREATE INDEX IF NOT EXISTS idx_hits_pageview ON hits(pageview_id)');
+    db_migrate_v7($db);
 
     // Daily summaries (kept indefinitely). Dates are local days in the configured timezone.
     // visitor_days/bounced/time_sum/time_count let ratios be weighted correctly across a range.
@@ -370,6 +372,26 @@ function db_migrate_v6(\SQLite3 $db): void {
 /** Migration v4 → v5: per-client login throttling. */
 function db_migrate_v5(\SQLite3 $db): void {
     db_create_login_attempts_table($db);
+}
+
+/** Only pageviews with a time beacon need an entry in the activity index. */
+function db_migrate_v7(\SQLite3 $db): void {
+    $db->exec('CREATE INDEX IF NOT EXISTS idx_hits_active ON hits(last_active_at) WHERE last_active_at IS NOT NULL');
+}
+
+/** Group once per visitor for both dashboard totals and daily rollups. */
+function raw_totals(\SQLite3 $db, string $where, array $params): array {
+    $stmt = $db->prepare("
+        SELECT COALESCE(SUM(views), 0) as pageviews, COUNT(*) as uniques,
+               COALESCE(SUM(views = 1), 0) as bounced,
+               COALESCE(SUM(seconds), 0) as time_sum, COALESCE(SUM(timed), 0) as time_count
+        FROM (
+            SELECT COUNT(*) as views, SUM(time_on_page) as seconds, COUNT(time_on_page) as timed
+            FROM hits WHERE {$where} GROUP BY visitor_hash
+        )
+    ");
+    bind_params($stmt, $params);
+    return $stmt->execute()->fetchArray(SQLITE3_ASSOC);
 }
 
 /**

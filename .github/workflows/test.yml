@@ -50,6 +50,9 @@ jobs:
       - name: Build analytics.php
         run: php build.php
 
+      - name: Test compiled tracker
+        run: node --test tests/tracker.test.cjs
+
       - name: Verify build
         run: |
           test -f analytics.php

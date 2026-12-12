@@ -106,13 +106,21 @@ class TrackingPipelineTest extends IntegrationTestCase
     public function testSelfReferralIsNotStored(): void
     {
         $this->hit(['page' => '/a', 'ref' => 'https://www.blog.com/previous']);
-        $this->hit(['page' => '/b', 'ref' => 'https://news.example.org/story']);
+        $this->hit(['page' => '/b', 'ref' => 'https://news.example.org/story?token=private#section']);
         $refs = self::$testDb->query('SELECT referrer_domain, referrer_url FROM hits ORDER BY id');
         $first = $refs->fetchArray(SQLITE3_ASSOC);
         $second = $refs->fetchArray(SQLITE3_ASSOC);
         $this->assertNull($first['referrer_domain']);
         $this->assertNull($first['referrer_url']);
         $this->assertSame('news.example.org', $second['referrer_domain']);
+        $this->assertNull($second['referrer_url']);
+    }
+
+    public function testZeroCampaignIsPreserved(): void
+    {
+        $this->hit(['utm_campaign' => '0', 'utm_medium' => '']);
+        $row = self::$testDb->querySingle('SELECT utm_campaign, utm_medium FROM hits', true);
+        $this->assertSame(['utm_campaign' => '0', 'utm_medium' => null], $row);
     }
 
     public static function pagePathProvider(): array
@@ -253,6 +261,18 @@ class TrackingPipelineTest extends IntegrationTestCase
         $this->assertSame('{}', \MintyMetrics\validate_event_props('{}'));
         $this->assertSame('{"0":"a"}', \MintyMetrics\validate_event_props('{"0":"a"}'));
         $this->assertNull(\MintyMetrics\validate_event_props('[1,2]'));
+    }
+
+    public function testEventPropertiesAndPageDistinguishRapidEvents(): void
+    {
+        $_GET = ['_v' => '1', 'site' => 'blog.com', 'name' => 'click', 'page' => '/a'];
+        foreach (['{"id":1}', '{"id":2}', '{"id":2}'] as $props) {
+            $_GET['p'] = $props;
+            \MintyMetrics\track_event();
+        }
+        $_GET['page'] = '/b';
+        \MintyMetrics\track_event();
+        $this->assertSame(3, $this->countRows('events'));
     }
 
     public function testDifferentEventsInSameSecondAreKept(): void

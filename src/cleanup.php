@@ -197,15 +197,7 @@ function summarize_day(string $date, string $site): void {
     $where = 'created_at BETWEEN :start AND :end AND site = :site';
     $params = [':start' => $dayStart, ':end' => $dayEnd, ':site' => $site];
 
-    $stmt = $db->prepare("
-        SELECT COUNT(*) as pageviews,
-               COUNT(DISTINCT visitor_hash) as uniques,
-               COALESCE(SUM(time_on_page), 0) as time_sum,
-               COUNT(time_on_page) as time_count
-        FROM hits WHERE {$where}
-    ");
-    bind_params($stmt, $params);
-    $totals = $stmt->execute()->fetchArray(SQLITE3_ASSOC);
+    $totals = raw_totals($db, $where, $params);
     $pageviews = (int) $totals['pageviews'];
 
     if ($pageviews === 0) {
@@ -216,15 +208,7 @@ function summarize_day(string $date, string $site): void {
     $timeSum = (float) $totals['time_sum'];
     $timeCount = (int) $totals['time_count'];
 
-    // Bounce rate (single-page visits)
-    $stmt = $db->prepare("
-        SELECT COUNT(*) as bounced FROM (
-            SELECT visitor_hash FROM hits WHERE {$where}
-            GROUP BY visitor_hash HAVING COUNT(*) = 1
-        )
-    ");
-    bind_params($stmt, $params);
-    $bounced = (int) $stmt->execute()->fetchArray(SQLITE3_ASSOC)['bounced'];
+    $bounced = (int) $totals['bounced'];
     $bounceRate = $uniques > 0 ? \round($bounced / $uniques, 4) : null;
     $avgTime = $timeCount > 0 ? \round($timeSum / $timeCount, 1) : null;
 
@@ -293,7 +277,7 @@ function summarize_column(\SQLite3 $db, string $column, int $limit, string $wher
         SELECT {$column} as val, COUNT(*) as views, COUNT(DISTINCT visitor_hash) as visitors
         FROM hits WHERE {$where}
         GROUP BY {$column}
-        ORDER BY {$orderSql}
+        ORDER BY {$orderSql}, val
         LIMIT {$limit}
     ");
     bind_params($stmt, $params);

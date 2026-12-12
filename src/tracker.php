@@ -21,7 +21,7 @@ const TRACKING_QUERY_PARAMS = ['gclid', 'gbraid', 'wbraid', 'dclid', 'gclsrc', '
 const SENSITIVE_QUERY_WORDS = ['token', 'auth', 'authorization', 'key', 'apikey', 'secret', 'password', 'passwd',
     'pwd', 'pass', 'email', 'mail', 'code', 'state', 'session', 'sessionid', 'sid', 'sig', 'signature', 'otp',
     'jwt', 'reset', 'ticket', 'nonce', 'credential', 'credentials', 'phone', 'ssn', 'hash'];
-const SENSITIVE_QUERY_SUBSTRING_REGEX = '/token|passw|secret|e-?mail|session|signature|api_?key|credential/';
+const SENSITIVE_QUERY_SUBSTRING_PATTERN = 'token|passw|secret|e-?mail|session|signature|api_?key|credential';
 
 /**
  * Record a pageview hit.
@@ -49,12 +49,11 @@ function track_hit(): void {
         $visitorHash = generate_visitor_hash($ip, $ua, get_salt(), $site);
 
         // Parse tracking data
-        $pagePath = clean_page_path($_GET['page'] ?? $_SERVER['REQUEST_URI'] ?? '/');
-        $referrer = truncate($_GET['ref'] ?? $_SERVER['HTTP_REFERER'] ?? '', MAX_REFERRER);
-        $referrerDomain = parse_referrer_domain($referrer);
+        $pagePath = clean_page_path($_GET['page'] ?? '/');
+        // Older trackers can send a full URL. Reports only need the domain.
+        $referrerDomain = parse_referrer_domain(truncate($_GET['ref'] ?? $_SERVER['HTTP_REFERER'] ?? '', MAX_REFERRER));
         if ($referrerDomain !== null && is_own_site($referrerDomain, $site)) {
             // Navigation within the site is not a referral
-            $referrer = '';
             $referrerDomain = null;
         }
         $utm = parse_utm($_GET);
@@ -82,11 +81,11 @@ function track_hit(): void {
             }
 
             $stmt = $db->prepare('
-                INSERT INTO hits (site, visitor_hash, page_path, referrer_url, referrer_domain,
+                INSERT INTO hits (site, visitor_hash, page_path, referrer_domain,
                     utm_source, utm_medium, utm_campaign, utm_term, utm_content,
                     country_code, device_type, browser, browser_ver, os, os_ver,
                     screen_res, language, pageview_id)
-                VALUES (:site, :hash, :page, :ref_url, :ref_domain,
+                VALUES (:site, :hash, :page, :ref_domain,
                     :utm_s, :utm_m, :utm_c, :utm_t, :utm_ct,
                     :country, :device, :browser, :browser_ver, :os, :os_ver,
                     :screen, :lang, :pv)
@@ -95,13 +94,10 @@ function track_hit(): void {
             $stmt->bindValue(':site', $site, SQLITE3_TEXT);
             $stmt->bindValue(':hash', $visitorHash, SQLITE3_TEXT);
             $stmt->bindValue(':page', $pagePath, SQLITE3_TEXT);
-            $stmt->bindValue(':ref_url', $referrer ?: null, $referrer ? SQLITE3_TEXT : SQLITE3_NULL);
             $stmt->bindValue(':ref_domain', $referrerDomain, $referrerDomain ? SQLITE3_TEXT : SQLITE3_NULL);
-            $stmt->bindValue(':utm_s', $utm['source'], $utm['source'] ? SQLITE3_TEXT : SQLITE3_NULL);
-            $stmt->bindValue(':utm_m', $utm['medium'], $utm['medium'] ? SQLITE3_TEXT : SQLITE3_NULL);
-            $stmt->bindValue(':utm_c', $utm['campaign'], $utm['campaign'] ? SQLITE3_TEXT : SQLITE3_NULL);
-            $stmt->bindValue(':utm_t', $utm['term'], $utm['term'] ? SQLITE3_TEXT : SQLITE3_NULL);
-            $stmt->bindValue(':utm_ct', $utm['content'], $utm['content'] ? SQLITE3_TEXT : SQLITE3_NULL);
+            foreach ([':utm_s' => 'source', ':utm_m' => 'medium', ':utm_c' => 'campaign', ':utm_t' => 'term', ':utm_ct' => 'content'] as $param => $key) {
+                $stmt->bindValue($param, $utm[$key], $utm[$key] !== null && $utm[$key] !== '' ? SQLITE3_TEXT : SQLITE3_NULL);
+            }
             $stmt->bindValue(':country', $countryCode, $countryCode ? SQLITE3_TEXT : SQLITE3_NULL);
             $stmt->bindValue(':device', $uaData['device'], SQLITE3_TEXT);
             $stmt->bindValue(':browser', $uaData['browser'], SQLITE3_TEXT);
@@ -265,10 +261,10 @@ function track_event(): void {
         $db = db();
         $db->exec('BEGIN IMMEDIATE');
         try {
-            // Separate bucket per event name/value: a burst of different events is fine,
-            // only an exact repeat within a second is dropped
+            // Only drop repeats of the same event, including its page and properties.
             $pageviewId = pageview_id_param($_GET['pv'] ?? '');
-            if (check_rate_limit('evt|' . $visitorHash . '|' . ($pageviewId ?? '') . '|' . $name . '|' . $value, $ip, 'evt')) {
+            $eventKey = \serialize([$visitorHash, $pageviewId, $pagePath, $name, $value, $props]);
+            if (check_rate_limit('evt|' . $eventKey, $ip, 'evt')) {
                 $db->exec('COMMIT');
                 return;
             }
@@ -353,15 +349,14 @@ function clean_page_path(string $page): string {
  * or personal data. Covers array syntax (token[], user[email]) and compound names.
  */
 function is_sensitive_query_name(string $name): bool {
-    if (\preg_match(SENSITIVE_QUERY_SUBSTRING_REGEX, $name)) {
-        return true;
-    }
-    foreach (\preg_split('/[\[\]_\-.]+/', $name, -1, PREG_SPLIT_NO_EMPTY) as $part) {
-        if (\in_array($part, SENSITIVE_QUERY_WORDS, true)) {
-            return true;
-        }
-    }
-    return false;
+    return (bool) \preg_match('/' . sensitive_query_pattern() . '/', $name);
+}
+
+/** Shared by PHP and the browser so sensitive parameters never need to leave the page. */
+function sensitive_query_pattern(): string {
+    static $pattern;
+    return $pattern ??= SENSITIVE_QUERY_SUBSTRING_PATTERN
+        . '|(?:^|[\[\]_.-])(?:' . \implode('|', SENSITIVE_QUERY_WORDS) . ')(?:$|[\[\]_.-])';
 }
 
 /**
@@ -422,10 +417,13 @@ function get_tracker_js(string $endpoint, string $site): string {
 /* {{TRACKER_JS}} */
 TRACKER_JS;
 
-    $js = \str_replace('{{ENDPOINT}}', js_string($endpoint), $js);
-    $js = \str_replace('{{SITE}}', js_string($site), $js);
-    $js = \str_replace('{{RESPECT_DNT}}', get_config('respect_dnt', '1') === '1' ? '1' : '0', $js);
-    return $js;
+    return \strtr($js, [
+        '{{ENDPOINT}}' => js_string($endpoint),
+        '{{SITE}}' => js_string($site),
+        '{{RESPECT_DNT}}' => get_config('respect_dnt', '1') === '1' ? '1' : '0',
+        '{{SENSITIVE_QUERY_PATTERN}}' => js_string(sensitive_query_pattern()),
+        '{{TRACKING_QUERY_PARAMS}}' => \implode(',', TRACKING_QUERY_PARAMS),
+    ]);
 }
 
 /**

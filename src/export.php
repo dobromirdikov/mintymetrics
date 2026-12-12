@@ -8,6 +8,7 @@ const EXPORT_MAX_ROWS = 100000;
 
 function export_csv(string $type, string $site, ?string $from, ?string $to): void {
     auth_require();
+    \session_write_close();
 
     $range = parse_date_range($from, $to);
     if (isset($range['error'])) {
@@ -60,25 +61,16 @@ function export_rows($output, string $type, string $site, string $from, string $
 
         case 'pages':
             csv_row($output, ['Page', 'Pageviews', 'Unique Visitors']);
-            $stmt = $db->prepare("
-                SELECT page_path, COUNT(*) as views, COUNT(DISTINCT visitor_hash) as uniques
-                FROM hits WHERE {$where}
-                GROUP BY page_path
-                ORDER BY views DESC
-            ");
-            csv_stream($output, $stmt, $params);
+            foreach (breakdown($site, $fromTs, $toTs, 'page_path', 'top_pages', 'views', -1, 0) as $row) {
+                csv_row($output, [$row['val'], $row['views'], $row['visitors']]);
+            }
             break;
 
         case 'referrers':
             csv_row($output, ['Referrer Domain', 'Visitors', 'Pageviews']);
-            $stmt = $db->prepare("
-                SELECT referrer_domain, COUNT(DISTINCT visitor_hash) as visitors, COUNT(*) as views
-                FROM hits WHERE {$where} AND referrer_domain IS NOT NULL
-                    AND referrer_domain != site AND referrer_domain != ('www.' || site) AND ('www.' || referrer_domain) != site
-                GROUP BY referrer_domain
-                ORDER BY visitors DESC
-            ");
-            csv_stream($output, $stmt, $params);
+            foreach (breakdown($site, $fromTs, $toTs, 'referrer_domain', 'top_referrers', 'visitors', -1, 0, true) as $row) {
+                csv_row($output, [$row['val'], $row['visitors'], $row['views']]);
+            }
             break;
 
         case 'utm':
@@ -95,13 +87,9 @@ function export_rows($output, string $type, string $site, string $from, string $
 
         case 'countries':
             csv_row($output, ['Country Code', 'Visitors']);
-            $stmt = $db->prepare("
-                SELECT country_code, COUNT(DISTINCT visitor_hash) as visitors
-                FROM hits WHERE {$where} AND country_code IS NOT NULL
-                GROUP BY country_code
-                ORDER BY visitors DESC
-            ");
-            csv_stream($output, $stmt, $params);
+            foreach (breakdown($site, $fromTs, $toTs, 'country_code', 'top_countries', 'visitors', -1, 0) as $row) {
+                csv_row($output, [$row['val'], $row['visitors']]);
+            }
             break;
 
         case 'events':

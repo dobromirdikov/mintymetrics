@@ -2,6 +2,18 @@
 
 ## [Unreleased]
 
+## [1.2.1] - 2026-12-12
+
+Replace the PHP file in place. The first request adds an index for recent activity (schema v7). Existing data stays intact.
+
+- Filter sensitive query parameters in the browser as well as on the server. New pageviews store only the referring domain.
+- Include archived top entries in page, referrer and country CSV exports. Rank merged reports across all raw groups, including those beyond the first 10,000.
+- Count seven days by default and apply the same inclusive date limit as the dashboard.
+- Count recent activity on older pages and avoid scanning a day of hits on each live poll.
+- Send a single time report when a browser fires both page hide and visibility events on exit.
+- Release the dashboard session lock before reports and exports, and calculate visitor totals and bounce rates in one query.
+- Keep rapid events with different properties or pages separate, and preserve campaign values of 0.
+
 ## [1.2.0] - 2026-10-29
 
 A reliability, security and accuracy release. Upgrading is a drop-in file replacement:
